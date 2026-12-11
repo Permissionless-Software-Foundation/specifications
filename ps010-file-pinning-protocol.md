@@ -13,7 +13,7 @@ this revision does not re-validate them.
 
 ### Date originally published: April 6, 2024
 
-### Date last updated: 2026-11-27
+### Date last updated: 2026-12-11
 
 ## Authors
 
@@ -96,7 +96,8 @@ deferred to Phase 2.
 ### Deployment phases
 
 v2.0.0 is deployed in two phases. The claim format, fee rules (`satsPerMb` plus
-the 100 KB floor), and the 98% tolerance are identical in both; the difference is
+the 100 KB floor and the 546-sat dust bound), and the 98% tolerance are
+identical in both; the difference is
 where the sats go and how the payable address is resolved.
 
 - **Phase 1 (this deployment).** File-hosting payments go directly to a single
@@ -130,7 +131,8 @@ fixed contract rather than inferred from code.
 - Proof-of-burn is removed as a payment mechanism, not retained as a legacy
   annex; validation is single-mode and BCH only — no dual-mode path exists
   (sections 7, 8).
-- The "$0.01 minimum cost" rule is the 100 KB floor (section 3).
+- The "$0.01 minimum cost" rule is the 100 KB floor; a separate 546-sat dust
+  bound guarantees the quoted amount is always relayable (section 3).
 - Unconfirmed claims are accepted with no special handling. Epoch resolution is
   by claim height everywhere, and an unconfirmed claim is assigned the height
   `currentTipHeight + 1` (section 7.2).
@@ -295,28 +297,43 @@ operator convenience only. Implementations MUST NOT call it during validation.
 
     requiredSats({ fileSizeBytes, satsPerMb }) =
         max( ceil( fileSizeBytes / 1e6 * satsPerMb ),
-             ceil( 0.1 * satsPerMb ) )
+             ceil( 0.1 * satsPerMb ),
+             546 )
 
 Defined once, in the shared `psffpp-payments` pool-registry library, and
 imported by both the announcer and the pin-service. Reimplementing it in a
 second place is a defect, because announcer and validator would be free to
-diverge. The second term is the 100 KB floor; see subsection 3.3.
+diverge. The second term is the 100 KB floor; the third is the BCH dust bound
+(546 sats). Both are minimum-charge rules; see subsection 3.3.
 
-### 3.3 Minimum charge (100 KB floor)
+### 3.3 Minimum charge (100 KB floor and dust bound)
 
 Every claim pays for at least 100 KB, whatever the actual file size:
 
 - Files of 100 KB or more are metered: `ceil(bytes/1e6 * satsPerMb)`.
 - Files smaller than 100 KB pay the floor: `ceil(0.1 * satsPerMb)`.
 
-The floor is a pricing rule, not a rounding allowance, so it is applied to the
-required amount *before* the 98% tolerance of section 7. It also keeps client and
-validator behaviour identical — there is no "clients charge a floor, validator
-does not" asymmetry to carry forward.
+In addition, no claim may be priced below the **BCH network dust limit of 546
+sats**: an output below the dust limit is uneconomical to spend and relaying
+nodes refuse to broadcast it, so any required amount below 546 sats would
+quote an unpayable price. The effective required amount is therefore
 
-`requiredSats()` MUST include the floor, and it is the only place the floor is
-defined. Clients MUST NOT compute a floor of their own, and pin-service MUST NOT
-re-derive one from `fileSizeBytes`.
+    requiredSats() = max( ceil(bytes/1e6 * satsPerMb),
+                          ceil(0.1 * satsPerMb),
+                          546 )
+
+These floors are pricing/relayability rules, not rounding allowances, so they
+are applied to the required amount *before* the 98% tolerance of section 7.
+They also keep client and validator behaviour identical — there is no "clients
+charge a floor, validator does not" asymmetry to carry forward.
+
+`requiredSats()` MUST include both floors, and it is the only place the floors
+are defined. Clients MUST NOT compute or add a floor of their own, and
+pin-service MUST NOT re-derive one from `fileSizeBytes`.
+
+Because the 98% tolerance is a rounding/overhead allowance and never a licence
+to dip below the relayable minimum, validation MUST accept nothing less than
+`max(floor(required * 0.98), 546)` (section 7).
 
 ---
 
@@ -423,8 +440,8 @@ Location: `psffpp-payments/lib/pool-registry/` (or `src/pool-registry/`):
 
 - `encodeAnnouncement({ poolCashAddr, validFromHeight, satsPerMb, prevRegistryTxid }) → hex script / outputs`
 - `decodeAnnouncement(opReturnHexOrAsm) → fields | null`
-- `requiredSats({ fileSizeBytes, satsPerMb }) → max(ceil(fileSizeBytes / 1e6 * satsPerMb), ceil(0.1 * satsPerMb))`
-  (the 100 KB floor is part of the shared definition — section 3)
+- `requiredSats({ fileSizeBytes, satsPerMb }) → max(ceil(fileSizeBytes / 1e6 * satsPerMb), ceil(0.1 * satsPerMb), 546)`
+  (the 100 KB floor and dust bound are part of the shared definition — section 3)
 - Unit tests with **fixture vectors** in `psffpp-payments/test/fixtures/registry-opreturn.json`
 
 Pin-service and announce CLI **must** import this lib (path dependency or
@@ -556,8 +573,8 @@ redundant copies of the content (section 1).
    the current epoch, failing closed if no epoch exists.
 2. Client: obtain file size in bytes.
 3. Client: `requiredSats = requiredSats({ fileSizeBytes, satsPerMb })` from the
-   shared library (section 3). The 100 KB floor is already inside that helper;
-   clients MUST NOT compute or add a floor of their own.
+   shared library (section 3). The 100 KB floor and dust bound are already
+   inside that helper; clients MUST NOT compute or add a floor of their own.
 4. Client: send BCH of exactly `requiredSats` (plus fee) to `address` — in Phase
    1, the single configured payout address (section 2). Prefer the API-returned
    `satsPerMb` over any locally cached value.
@@ -610,8 +627,9 @@ address (section 2). The rules collapse to:
 2. `satsPaid = Σ vout[i].value` over the payment tx's outputs whose address
    equals the configured payout address. Other outputs never count.
 3. `required = requiredSats({ fileSizeBytes, satsPerMb })` using the configured
-   `satsPerMb`; the 100 KB floor is inside that helper (section 3).
-4. Pass if `satsPaid >= floor(required * 0.98)`.
+   `satsPerMb`; the 100 KB floor and dust bound are inside that helper
+   (section 3).
+4. Pass if `satsPaid >= max(floor(required * 0.98), 546)`.
 
 Phase-1 pin records keep the same field names as section 7.5 (`paymentKind`,
 `satsPaid`, `poolAddress`), with `poolAddress` holding the payout address. Every
@@ -633,8 +651,8 @@ Always active when `POOL_REGISTRY_CONTROLLER` is set.
    address equals `epoch.poolAddress`. Multiple pool outputs count. Change to
    other addresses is ignored. Non-pool outputs never count.
 5. `required = requiredSats({ fileSizeBytes, satsPerMb: epoch.satsPerMb })`,
-   which already includes the 100 KB floor (section 3).
-6. Pass if `satsPaid >= floor(required * 0.98)`.
+   which already includes the 100 KB floor and dust bound (section 3).
+6. Pass if `satsPaid >= max(floor(required * 0.98), 546)`.
 7. Record `paymentKind = 'bch-pool'`, `satsPaid`, and `poolAddress`.
 
 The 98% tolerance is a rounding/overhead allowance. It is not licence to
@@ -664,7 +682,8 @@ That is the whole of the unconfirmed-transaction handling. There is no
 confirmed-only rule, no re-validation-on-confirmation step, no recorded epoch id
 kept for audit, and no replay-time special case. Validation resolves one epoch
 from the claim's height, sums payment outputs to that epoch's pool address,
-applies `requiredSats` (including the 100 KB floor) with the 98% tolerance, and
+applies `requiredSats` (including the 100 KB floor and dust bound) with the 98%
+tolerance, and
 passes or fails once.
 
 **Accepted residual risk — pool rotation between acceptance and confirmation.**
@@ -693,7 +712,7 @@ distinguishably (log/`details` string), not collapsed into one generic error:
   the payout address is valid at all heights, so F3 cannot fire.
 - F4 — Payment TX unfetchable: the txid in field 2 does not exist, or its
   transaction cannot be retrieved from the node.
-- F5 — Insufficient sats: `satsPaid < floor(required * 0.98)`.
+- F5 — Insufficient sats: `satsPaid < max(floor(required * 0.98), 546)`.
 - F6 — Presented tx is not a valid BCH payment: it has no output to the
   validating address (the Phase-1 payout address, or the epoch pool address in
   Phase 2), e.g. the txid names an unrelated transaction, or pays only
@@ -802,8 +821,9 @@ unchanged; this specification does not mark a payment txid as globally consumed
   confirms. This is a low-probability, accepted residual risk (section 7.2). Add
   no detection logic: renew the claim against the current epoch rather than
   special-casing it.
-- 100 KB floor: it is a pricing rule inside `requiredSats()` (section 3), not a
-  rounding allowance. Do not re-derive the floor on only one side of the wire.
+- 100 KB floor and dust bound: they are floor rules inside `requiredSats()`
+  (section 3), not rounding allowances. Do not re-derive either on only one
+  side of the wire.
 - User key material: `psffpp-client` accepts a WIF in tus metadata and
   `ipfs-file-stager` stores a WIF in Mongo. Neither may survive M4.
 
@@ -871,7 +891,8 @@ operator-configured BCH payout address — the `pinning` wallet
 (`bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr`, SLIP-0044 coin type
 145) — not to a CashScript pool. `satsPerMb` is operator-configured (env) and
 served by `GET /ipfs/payment-address`; validation is
-`satsPaid >= floor(required * 0.98)` against that single address, failing closed
+`satsPaid >= max(floor(required * 0.98), 546)` against that single address,
+failing closed
 if the address or `satsPerMb` is unset; there is no registry, no epoch, and no
 pool rotation. The CashScript pool/share contracts, the `PSP1` registry and pool
 rotation are deferred until the payment loop is verified end-to-end; after that
